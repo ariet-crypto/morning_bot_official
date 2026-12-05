@@ -60,32 +60,106 @@ lock = asyncio.Lock()
 
 
 # ───────────────────────────── ПОГОДА ─────────────────────────────
-async def get_weather(session):
+WEATHER_KEYS = ("temperature_2m", "apparent_temperature", "weather_code", "rain", "showers",
+                "snowfall", "precipitation_probability", "wind_speed_10m", "wind_gusts_10m")
+
+
+async def fetch_open_meteo(session):
     params = {
         "latitude": LAT,
         "longitude": LON,
-        "hourly": ("temperature_2m,apparent_temperature,weather_code,rain,showers,"
-                   "snowfall,precipitation_probability,wind_speed_10m,wind_gusts_10m"),
+        "hourly": ",".join(WEATHER_KEYS),
         "wind_speed_unit": "ms",
         "timezone": TIMEZONE,
         "forecast_days": 1,
     }
-    # Хостинг делит один адрес со многими сервисами, поэтому погода иногда отвечает 429.
-    # Пробуем несколько раз с паузами.
-    last_error = None
-    for delay in (0, 2, 5, 9):
-        if delay:
-            await asyncio.sleep(delay)
+    async with session.get("https://api.open-meteo.com/v1/forecast", params=params) as r:
+        r.raise_for_status()
+        return (await r.json())["hourly"]
+
+
+def symbol_to_code(symbol):
+    """Переводим название погоды из met.no в коды, которые понимает остальной код."""
+    s = symbol.lower()
+    if "thunder" in s:
+        return 95
+    if "snow" in s or "sleet" in s:
+        return 73
+    if "rain" in s:
+        return 63
+    if "fog" in s:
+        return 45
+    if "partlycloudy" in s or "fair" in s:
+        return 2
+    if "clearsky" in s:
+        return 0
+    return 3
+
+
+def wind_chill(temp, wind_ms):
+    """Температура «как ощущается» с учётом ветра (формула для холода)."""
+    kmh = wind_ms * 3.6
+    if temp <= 10 and kmh > 4.8:
+        return 13.12 + 0.6215 * temp - 11.37 * kmh ** 0.16 + 0.3965 * temp * kmh ** 0.16
+    return temp
+
+
+async def fetch_met_no(session):
+    """Запасной источник погоды: met.no (норвежская метеослужба)."""
+    params = {"lat": round(LAT, 4), "lon": round(LON, 4)}
+    headers = {"User-Agent": "morning-school-bot/1.0 personal-project"}
+    async with session.get("https://api.met.no/weatherapi/locationforecast/2.0/complete",
+                           params=params, headers=headers) as r:
+        r.raise_for_status()
+        data = await r.json()
+
+    today = dt.datetime.now(TZ).date()
+    by_hour = {}
+    for item in data["properties"]["timeseries"]:
+        t = dt.datetime.fromisoformat(item["time"].replace("Z", "+00:00")).astimezone(TZ)
+        if t.date() == today:
+            by_hour[t.hour] = item["data"]
+    if not by_hour:
+        raise RuntimeError("met.no: нет данных на сегодня")
+
+    out = {k: [] for k in WEATHER_KEYS}
+    for hour in range(24):
+        # Прошедших часов в прогнозе нет, берём ближайший доступный
+        d = by_hour[min(by_hour, key=lambda x: abs(x - hour))]
+        det = d["instant"]["details"]
+        n1 = d.get("next_1_hours") or {}
+        n1_det = n1.get("details") or {}
+        symbol = (n1.get("summary") or d.get("next_6_hours", {}).get("summary") or {}).get("symbol_code", "cloudy")
+
+        temp = det.get("air_temperature", 0)
+        wind = det.get("wind_speed", 0)
+        amount = n1_det.get("precipitation_amount", 0) or 0
+        prob = n1_det.get("probability_of_precipitation")
+        if prob is None:
+            prob = 60 if amount >= 0.1 else 0
+        is_snow = "snow" in symbol or "sleet" in symbol
+
+        out["temperature_2m"].append(temp)
+        out["apparent_temperature"].append(wind_chill(temp, wind))
+        out["weather_code"].append(symbol_to_code(symbol))
+        out["rain"].append(0 if is_snow else amount)
+        out["showers"].append(0)
+        out["snowfall"].append(amount if is_snow else 0)
+        out["precipitation_probability"].append(prob)
+        out["wind_speed_10m"].append(wind)
+        out["wind_gusts_10m"].append(det.get("wind_speed_of_gust", wind))
+    return out
+
+
+async def get_weather(session):
+    """Пробуем Open-Meteo, при отказе (например, 429) переключаемся на met.no."""
+    for fetch in (fetch_open_meteo, fetch_met_no, fetch_open_meteo, fetch_met_no):
         try:
-            async with session.get("https://api.open-meteo.com/v1/forecast", params=params) as r:
-                if r.status in (429, 500, 502, 503, 504):
-                    last_error = f"HTTP {r.status}"
-                    continue
-                r.raise_for_status()
-                return (await r.json())["hourly"]
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            last_error = e
-    raise RuntimeError(f"сервис погоды не ответил: {last_error}")
+            return await fetch(session)
+        except Exception as e:
+            print(f"{fetch.__name__}: {e}")
+            await asyncio.sleep(2)
+    raise RuntimeError("ни один сервис погоды не ответил")
 
 
 def fmt_temp(x):
