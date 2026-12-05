@@ -70,9 +70,22 @@ async def get_weather(session):
         "timezone": TIMEZONE,
         "forecast_days": 1,
     }
-    async with session.get("https://api.open-meteo.com/v1/forecast", params=params) as r:
-        r.raise_for_status()
-        return (await r.json())["hourly"]
+    # Хостинг делит один адрес со многими сервисами, поэтому погода иногда отвечает 429.
+    # Пробуем несколько раз с паузами.
+    last_error = None
+    for delay in (0, 2, 5, 9):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            async with session.get("https://api.open-meteo.com/v1/forecast", params=params) as r:
+                if r.status in (429, 500, 502, 503, 504):
+                    last_error = f"HTTP {r.status}"
+                    continue
+                r.raise_for_status()
+                return (await r.json())["hourly"]
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            last_error = e
+    raise RuntimeError(f"сервис погоды не ответил: {last_error}")
 
 
 def fmt_temp(x):
@@ -191,8 +204,9 @@ def prep_text(now):
     return f"🚪 Выход в {LEAVE_TIME:%H:%M}\n⏳ На сборы: {left}{rush}"
 
 
-def build_message(h, now):
-    wd = now.weekday()
+def build_message(h, now, wd=None):
+    if wd is None:
+        wd = now.weekday()
     parts = [f"☀️ <b>Доброе утро!</b> {WEEKDAYS[wd]}, {now.day} {MONTHS[now.month - 1]}"]
 
     weather = weather_block(h) if h else "Не получилось загрузить погоду, посмотри в приложении."
@@ -215,9 +229,11 @@ def build_message(h, now):
 
 
 # ───────────────────────────── ОТПРАВКА ─────────────────────────────
-async def send_summary(session, force=False):
+async def send_summary(session, force=False, test_day=None):
     async with lock:
         now = dt.datetime.now(TZ)
+        if test_day is not None:
+            force = True  # тестовая отправка не учитывается как сводка за сегодня
         if not force and state["last_date"] == now.date():
             return False
         try:
@@ -225,11 +241,12 @@ async def send_summary(session, force=False):
         except Exception as e:
             print("Погода недоступна:", e)
             h = None
-        text = build_message(h, now)
+        text = build_message(h, now, wd=test_day)
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
         async with session.post(url, json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}) as r:
             r.raise_for_status()
-        state["last_date"] = now.date()
+        if test_day is None:
+            state["last_date"] = now.date()
         return True
 
 
@@ -237,8 +254,11 @@ async def wake(request):
     token = request.query.get("token", "")
     if not hmac.compare_digest(token.encode(), SECRET.encode()):
         return web.Response(status=403, text="forbidden")
+    day = request.query.get("day", "")
+    test_day = int(day) if day.isdigit() and int(day) <= 6 else None  # 0=пн ... 6=вс
     try:
-        sent = await send_summary(request.app["session"], force=request.query.get("force") == "1")
+        sent = await send_summary(request.app["session"], force=request.query.get("force") == "1",
+                                  test_day=test_day)
     except Exception as e:
         print("Ошибка отправки:", e)
         return web.Response(status=502, text="telegram error")
